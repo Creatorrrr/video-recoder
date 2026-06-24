@@ -1,0 +1,7 @@
+.venv/
+.cache/
+.codex-analysis/
+recordings/
+__pycache__/
+*.py[cod]
+.DS_Store
