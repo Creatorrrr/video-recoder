@@ -126,6 +126,14 @@ class RecordingPlaybackTests(unittest.TestCase):
             self.assertEqual(metadata["frame_counts"]["depth"], 1)
             self.assertEqual(metadata["frame_counts"]["disparity"], 1)
             self.assertEqual(metadata["frame_counts"]["rgb"], 1)
+            self.assertEqual(metadata["recording"]["sync_policy"], "realtime_consumed")
+            self.assertTrue(metadata["recording"]["streams_are_rate_independent"])
+            self.assertEqual(metadata["recording"]["output_queue"], {"blocking": False, "max_size": 4})
+            self.assertIn("recorder_queue_full", metadata["recording"]["drop_count_scope"])
+            self.assertIn("DepthAI non-blocking output queue overwrites", metadata["recording"]["drop_count_scope"])
+            self.assertEqual(metadata["drop_counts"]["rgb"], 0)
+            self.assertEqual(metadata["stream_stats"]["depth"]["count"], 1)
+            self.assertEqual(metadata["seq_gap_stats"]["depth"]["gap_events"], 0)
             self.assertEqual(metadata["calibration"]["eeprom"]["fake"], True)
 
             events = read_jsonl(session.path / "events.jsonl")
@@ -185,6 +193,51 @@ class RecordingPlaybackTests(unittest.TestCase):
             np.testing.assert_array_equal(np.load(session.path / rgb_event["payload_path"]), rgb)
             np.testing.assert_array_equal(np.load(session.path / left_event["payload_path"]), left)
             np.testing.assert_array_equal(np.load(session.path / depth_event["payload_path"]), depth)
+
+    def test_recording_metadata_reports_stream_rate_and_sequence_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            rgb = np.zeros((2, 2, 3), dtype=np.uint8)
+            depth = np.ones((2, 2), dtype=np.uint16)
+
+            session = RecordingSession(
+                Path(temp_dir),
+                ViewerConfig(queue_size=3),
+                {"name": "Fake OAK", "mxid": "FAKE123", "usb_label": "recorded", "imu_enabled": True, "cameras": []},
+                None,
+            )
+            recorder = RecorderThread(session, max_queue_size=8)
+            recorder.start()
+            self.assertTrue(recorder.submit(make_sample("rgb", rgb, 1, {"mode": "bgr"})))
+            self.assertTrue(recorder.submit(make_sample("rgb", rgb, 3, {"mode": "bgr"})))
+            self.assertTrue(recorder.submit(make_sample("depth", depth, 10, {"mode": "uint16_mm"})))
+            recorder.stop()
+            recorder.join(timeout=5)
+            self.assertFalse(recorder.is_alive())
+
+            metadata = json.loads((session.path / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["schema_version"], 3)
+            self.assertEqual(metadata["recording"]["sync_policy"], "realtime_consumed")
+            self.assertEqual(metadata["recording"]["output_queue"], {"blocking": False, "max_size": 3})
+
+            rgb_stats = metadata["stream_stats"]["rgb"]
+            self.assertEqual(rgb_stats["count"], 2)
+            self.assertEqual(rgb_stats["timestamp_count"], 2)
+            self.assertAlmostEqual(rgb_stats["duration_s"], 0.2)
+            self.assertAlmostEqual(rgb_stats["effective_fps"], 5.0)
+            self.assertAlmostEqual(rgb_stats["median_dt_ms"], 200.0)
+            self.assertAlmostEqual(rgb_stats["p95_dt_ms"], 200.0)
+
+            rgb_seq_gaps = metadata["seq_gap_stats"]["rgb"]
+            self.assertEqual(rgb_seq_gaps["count"], 2)
+            self.assertEqual(rgb_seq_gaps["first_seq"], 1)
+            self.assertEqual(rgb_seq_gaps["last_seq"], 3)
+            self.assertEqual(rgb_seq_gaps["gap_events"], 1)
+            self.assertEqual(rgb_seq_gaps["missing_sequences"], 1)
+            self.assertEqual(rgb_seq_gaps["max_gap"], 2)
+
+            depth_stats = metadata["stream_stats"]["depth"]
+            self.assertEqual(depth_stats["count"], 1)
+            self.assertIsNone(depth_stats["effective_fps"])
 
     def test_playback_worker_replays_saved_session_events(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -40,9 +40,13 @@ USB_SPEED_LABELS = {
     "UNKNOWN": "UNKNOWN",
 }
 
-RECORDING_SCHEMA_VERSION = 2
+RECORDING_SCHEMA_VERSION = 3
 DEFAULT_RECORDINGS_DIR = Path("recordings")
 FRAME_STREAMS = {"rgb", "left", "right", "depth", "disparity"}
+DROP_COUNT_SCOPE = (
+    "RecorderThread submit/write failures only: recorder_queue_full and write_error. "
+    "DepthAI non-blocking output queue overwrites before tryGet are not counted here."
+)
 
 try:
     cv2.setNumThreads(1)
@@ -389,6 +393,68 @@ def write_json_line(handle: Any, record: dict[str, Any]) -> None:
     handle.flush()
 
 
+def summarize_stream_timing(frame_count: int, timestamps_ns: list[int | None]) -> dict[str, Any]:
+    timestamps = [int(value) for value in timestamps_ns if value is not None]
+    summary: dict[str, Any] = {
+        "count": int(frame_count),
+        "timestamp_count": len(timestamps),
+        "first_ts_device_ns": timestamps[0] if timestamps else None,
+        "last_ts_device_ns": timestamps[-1] if timestamps else None,
+        "duration_s": None,
+        "effective_fps": None,
+        "median_dt_ms": None,
+        "p95_dt_ms": None,
+        "min_dt_ms": None,
+        "max_dt_ms": None,
+        "non_monotonic_intervals": 0,
+    }
+    if len(timestamps) < 2:
+        return summary
+
+    deltas_ns = np.diff(np.array(timestamps, dtype=np.int64))
+    deltas_ms = deltas_ns.astype(np.float64) / 1_000_000.0
+    positive_duration_s = max(0.0, (timestamps[-1] - timestamps[0]) / 1_000_000_000.0)
+    summary.update(
+        {
+            "duration_s": positive_duration_s,
+            "effective_fps": ((len(timestamps) - 1) / positive_duration_s) if positive_duration_s > 0 else None,
+            "median_dt_ms": float(np.median(deltas_ms)),
+            "p95_dt_ms": float(np.percentile(deltas_ms, 95)),
+            "min_dt_ms": float(np.min(deltas_ms)),
+            "max_dt_ms": float(np.max(deltas_ms)),
+            "non_monotonic_intervals": int(np.count_nonzero(deltas_ns <= 0)),
+        }
+    )
+    return summary
+
+
+def summarize_sequence_gaps(sequences: list[int | None]) -> dict[str, Any]:
+    observed = [int(value) for value in sequences if value is not None]
+    summary: dict[str, Any] = {
+        "count": len(observed),
+        "first_seq": observed[0] if observed else None,
+        "last_seq": observed[-1] if observed else None,
+        "gap_events": 0,
+        "missing_sequences": 0,
+        "max_gap": 0,
+        "duplicate_sequences": 0,
+    }
+    if len(observed) < 2:
+        return summary
+
+    unique_sorted = sorted(set(observed))
+    gaps = [right - left for left, right in zip(unique_sorted, unique_sorted[1:]) if right - left > 1]
+    summary.update(
+        {
+            "gap_events": len(gaps),
+            "missing_sequences": int(sum(gap - 1 for gap in gaps)),
+            "max_gap": int(max(gaps, default=0)),
+            "duplicate_sequences": len(observed) - len(unique_sorted),
+        }
+    )
+    return summary
+
+
 def depth_to_display(depth: np.ndarray, max_depth_mm: int) -> tuple[np.ndarray, str]:
     valid = depth[depth > 0]
     if valid.size:
@@ -604,7 +670,9 @@ class RecordingSession:
         self.calibration = calibration
         self.lock = threading.Lock()
         self.frame_counts = {stream: 0 for stream in FRAME_STREAMS}
-        self.drop_counts: dict[str, int] = {}
+        self.drop_counts: dict[str, int] = {stream: 0 for stream in FRAME_STREAMS}
+        self._stream_timestamps_ns: dict[str, list[int | None]] = {stream: [] for stream in FRAME_STREAMS}
+        self._stream_sequences: dict[str, list[int | None]] = {stream: [] for stream in FRAME_STREAMS}
         self.event_count = 0
         self.closed = False
 
@@ -612,6 +680,28 @@ class RecordingSession:
         self.imu_file = (self.path / "imu.jsonl").open("a", encoding="utf-8")
         self.system_file = (self.path / "system.jsonl").open("a", encoding="utf-8")
         self._write_metadata(status="recording")
+
+    def _frame_stream_names(self) -> list[str]:
+        streams = set(FRAME_STREAMS)
+        streams.update(self.frame_counts)
+        streams.update(self._stream_timestamps_ns)
+        streams.update(self._stream_sequences)
+        return sorted(streams)
+
+    def _stream_stats(self) -> dict[str, Any]:
+        return {
+            stream: summarize_stream_timing(
+                self.frame_counts.get(stream, 0),
+                self._stream_timestamps_ns.get(stream, []),
+            )
+            for stream in self._frame_stream_names()
+        }
+
+    def _seq_gap_stats(self) -> dict[str, Any]:
+        return {
+            stream: summarize_sequence_gaps(self._stream_sequences.get(stream, []))
+            for stream in self._frame_stream_names()
+        }
 
     def _write_metadata(self, status: str) -> None:
         metadata = {
@@ -626,11 +716,20 @@ class RecordingSession:
             "recording": {
                 "shape_policy": "preserve_stream_output_shape",
                 "stereo_decimation_factor": self.config.stereo_decimation_factor,
+                "sync_policy": "realtime_consumed",
+                "streams_are_rate_independent": True,
+                "output_queue": {
+                    "blocking": False,
+                    "max_size": self.config.queue_size,
+                },
+                "drop_count_scope": DROP_COUNT_SCOPE,
             },
             "device": self.device_metadata,
             "calibration": self.calibration,
-            "frame_counts": self.frame_counts,
-            "drop_counts": self.drop_counts,
+            "frame_counts": dict(self.frame_counts),
+            "drop_counts": dict(self.drop_counts),
+            "stream_stats": self._stream_stats(),
+            "seq_gap_stats": self._seq_gap_stats(),
             "event_count": self.event_count,
             "streams": sorted(FRAME_STREAMS),
             "storage": {
@@ -682,6 +781,8 @@ class RecordingSession:
                 }
             )
             write_json_line(self.events_file, event)
+            self._stream_timestamps_ns.setdefault(stream, []).append(sample.ts_device_ns)
+            self._stream_sequences.setdefault(stream, []).append(sample.sequence_num)
             self.event_count += 1
 
     def _record_imu(self, sample: StreamSample) -> None:

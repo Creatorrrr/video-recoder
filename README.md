@@ -88,6 +88,8 @@ Keyboard shortcuts:
 
 Recording is attached to the DepthAI message path, not the rendered Tk canvas. While recording, RGB, left mono, right mono, depth, disparity, IMU packets, and system telemetry are written before display-only color maps are applied. Frame payloads are saved at each stream's actual DepthAI output resolution. The stereo node uses decimation factor `1` by default so depth and disparity are computed at the mono input resolution.
 
+The recording policy is `realtime_consumed`: each stream is saved when the live app receives a DepthAI packet for that stream. Streams are rate-independent and asynchronous, so RGB and depth are not guaranteed to have the same FPS, count, sequence numbers, or one-to-one frame pairing. DepthAI output queues are opened with `blocking=False` and `maxSize` from `--queue-size`; packets overwritten inside those non-blocking queues before the app calls `tryGet()` are not counted as recorder drops.
+
 Session layout:
 
 ```text
@@ -105,7 +107,7 @@ recordings/
       disparity/*.npy
 ```
 
-`metadata.json` includes the schema version, viewer config, DepthAI version, device metadata, calibration metadata when available, frame counts, drop counts, event count, and storage layout. `events.jsonl` is the replay timeline. `imu.jsonl` and `system.jsonl` duplicate those telemetry events for easier inspection.
+`metadata.json` includes the schema version, viewer config, DepthAI version, device metadata, calibration metadata when available, recording policy, output queue policy, frame counts, recorder drop counts, stream timing stats, sequence gap stats, event count, and storage layout. `drop_counts` only covers the recorder's own `recorder_queue_full` and `write_error` events; it does not measure DepthAI queue overwrites. `events.jsonl` is the replay timeline. `imu.jsonl` and `system.jsonl` duplicate those telemetry events for easier inspection.
 
 Each frame event records stream name, sequence number, device timestamp, host timestamp, host receive time, payload path, shape, dtype, and stream metadata. Depth and disparity payloads are stored as raw output arrays; colorized views are regenerated only for display and playback.
 
