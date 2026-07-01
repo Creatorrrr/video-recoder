@@ -22,6 +22,11 @@ from PIL import Image, ImageTk
 import tkinter as tk
 from tkinter import ttk
 
+try:
+    import sounddevice as sd
+except Exception:  # noqa: BLE001 - audio capture is optional.
+    sd = None
+
 
 STREAM_TITLES = {
     "rgb": "RGB",
@@ -40,9 +45,20 @@ USB_SPEED_LABELS = {
     "UNKNOWN": "UNKNOWN",
 }
 
-RECORDING_SCHEMA_VERSION = 3
+RECORDING_SCHEMA_VERSION = 4
 DEFAULT_RECORDINGS_DIR = Path("recordings")
 FRAME_STREAMS = {"rgb", "left", "right", "depth", "disparity"}
+AUDIO_STREAM = "respeaker_audio"
+AUDIO_STREAMS = {AUDIO_STREAM}
+RESPEAKER_CHANNEL_MAP_6CH = [
+    "processed_auto_select",
+    "raw_mic_0",
+    "raw_mic_2",
+    "asr_or_aec_residual_3",
+    "raw_mic_1",
+    "raw_mic_3",
+]
+RESPEAKER_CHANNEL_MAP_2CH = ["conference_processed", "asr_auto_select"]
 DROP_COUNT_SCOPE = (
     "RecorderThread submit/write failures only: recorder_queue_full and write_error. "
     "DepthAI non-blocking output queue overwrites before tryGet are not counted here."
@@ -56,16 +72,21 @@ except cv2.error:
 
 @dataclasses.dataclass(frozen=True)
 class ViewerConfig:
-    fps: float = 10.0
+    fps: float = 30.0
     rgb_width: int = 640
     rgb_height: int = 360
     stereo_decimation_factor: int = 1
     max_depth_mm: int = 8000
     queue_size: int = 4
     enable_imu: bool = True
-    display_fps: float = 10.0
+    display_fps: float = 30.0
     playback_display_fps: float = 10.0
     telemetry_fps: float = 4.0
+    enable_audio: bool = True
+    audio_device_substring: str = "reSpeaker XVF3800"
+    audio_sample_rate: int = 16000
+    audio_channels: int = 0
+    audio_chunk_seconds: float = 0.5
     auto_start: bool = False
     smoke_seconds: float = 0.0
     record_smoke_seconds: float = 0.0
@@ -578,6 +599,226 @@ def system_text_from_readings(readings: dict[str, Any]) -> str:
     return "\n".join(lines) if lines else "System telemetry unavailable"
 
 
+def channel_map_for_audio_device(name: str, channels: int) -> list[str] | None:
+    if "respeaker" not in name.lower():
+        return None
+    if channels == 6:
+        return RESPEAKER_CHANNEL_MAP_6CH
+    if channels == 2:
+        return RESPEAKER_CHANNEL_MAP_2CH
+    return [f"channel_{index}" for index in range(channels)]
+
+
+def collect_audio_device_metadata(config: ViewerConfig) -> dict[str, Any]:
+    if not config.enable_audio:
+        return {"status": "disabled", "label": "Mic array: disabled"}
+    if sd is None:
+        return {
+            "status": "unavailable",
+            "label": "Mic array: unavailable (sounddevice missing)",
+            "error": "Python package sounddevice is not installed",
+        }
+
+    try:
+        devices = sd.query_devices()
+    except Exception as exc:  # noqa: BLE001 - optional device discovery should not stop video capture.
+        return {"status": "error", "label": "Mic array: error", "error": f"{type(exc).__name__}: {exc}"}
+
+    needle = config.audio_device_substring.lower()
+    for index, device in enumerate(devices):
+        name = str(device.get("name", ""))
+        max_input_channels = int(device.get("max_input_channels") or 0)
+        if max_input_channels <= 0 or needle not in name.lower():
+            continue
+        requested_channels = config.audio_channels if config.audio_channels > 0 else max_input_channels
+        channels = min(max_input_channels, max(1, int(requested_channels)))
+        sample_rate = int(config.audio_sample_rate or device.get("default_samplerate") or 16000)
+        try:
+            sd.check_input_settings(device=index, channels=channels, samplerate=sample_rate, dtype="int16")
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "error",
+                "label": f"Mic array: {name} settings error",
+                "name": name,
+                "index": index,
+                "max_input_channels": max_input_channels,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+        return {
+            "status": "connected",
+            "label": f"Mic array: connected {channels}ch @ {sample_rate}Hz",
+            "name": name,
+            "index": index,
+            "hostapi": int(device.get("hostapi", 0)),
+            "max_input_channels": max_input_channels,
+            "max_output_channels": int(device.get("max_output_channels") or 0),
+            "default_samplerate": float(device.get("default_samplerate") or 0.0),
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "dtype": "int16",
+            "chunk_seconds": float(config.audio_chunk_seconds),
+            "channel_map": channel_map_for_audio_device(name, channels),
+        }
+
+    return {
+        "status": "not_connected",
+        "label": f"Mic array: not connected ({config.audio_device_substring})",
+    }
+
+
+def format_audio_metadata(metadata: dict[str, Any] | None) -> str:
+    if not metadata:
+        return "Mic array: unknown"
+    label = metadata.get("label")
+    if label:
+        return str(label)
+    status = str(metadata.get("status") or "unknown")
+    if status == "connected":
+        return f"Mic array: connected {metadata.get('channels')}ch @ {metadata.get('sample_rate')}Hz"
+    return f"Mic array: {status}"
+
+
+def dbfs(value: float) -> float:
+    if value <= 0:
+        return -120.0
+    return max(-120.0, 20.0 * math.log10(value / 32768.0))
+
+
+def audio_monitor_event_from_chunk(audio: np.ndarray, metadata: dict[str, Any], host_received_ns: int) -> dict[str, Any]:
+    array = np.asarray(audio)
+    if array.ndim == 1:
+        array = array.reshape(-1, 1)
+    frames = int(array.shape[0]) if array.ndim >= 1 else 0
+    channels = int(array.shape[1]) if array.ndim >= 2 else int(metadata.get("channels") or 0)
+    if frames:
+        float_audio = array.astype(np.float64, copy=False)
+        rms = np.sqrt(np.mean(float_audio * float_audio, axis=0))
+        peak = np.max(np.abs(array.astype(np.int64, copy=False)), axis=0)
+    else:
+        rms = np.zeros(channels, dtype=np.float64)
+        peak = np.zeros(channels, dtype=np.int64)
+    sample_offset_start = int(metadata.get("sample_offset") or 0)
+    event = {
+        "type": "audio_monitor",
+        "stream": AUDIO_STREAM,
+        "host_received_ns": host_received_ns,
+        "chunk_index": int(metadata.get("chunk_index") or 0),
+        "sample_offset": sample_offset_start + frames,
+        "frames": frames,
+        "sample_rate": int(metadata.get("sample_rate") or 0),
+        "channels": channels,
+        "rms": [float(value) for value in rms.tolist()],
+        "rms_dbfs": [round(dbfs(float(value)), 1) for value in rms.tolist()],
+        "peak": [int(value) for value in peak.tolist()],
+        "capture_status": str(metadata.get("capture_status") or ""),
+    }
+    event["text"] = audio_monitor_text(event)
+    return event
+
+
+def audio_monitor_text(event: dict[str, Any]) -> str:
+    capture_status = str(event.get("capture_status") or "")
+    state = "receiving" if not capture_status else f"receiving ({capture_status})"
+    sample_rate = int(event.get("sample_rate") or 0)
+    frames = int(event.get("frames") or 0)
+    channels = int(event.get("channels") or 0)
+    chunk_index = int(event.get("chunk_index") or 0)
+    sample_offset = int(event.get("sample_offset") or 0)
+    duration_ms = (frames / sample_rate * 1000.0) if sample_rate else 0.0
+    rms_dbfs = event.get("rms_dbfs") or []
+    peak = event.get("peak") or []
+    rms_text = ", ".join(f"ch{index}:{float(value):.1f}" for index, value in enumerate(rms_dbfs))
+    peak_text = ", ".join(f"ch{index}:{int(value)}" for index, value in enumerate(peak))
+    lines = [
+        state,
+        f"chunk: {chunk_index}  frames: {frames}  {duration_ms:.1f} ms",
+        f"sample offset: {sample_offset}",
+        f"format: {channels} ch @ {sample_rate} Hz",
+        f"rms dBFS: {rms_text or 'n/a'}",
+        f"peak: {peak_text or 'n/a'}",
+    ]
+    return "\n".join(lines)
+
+
+def audio_status_monitor_text(audio: dict[str, Any]) -> str:
+    lines = [format_audio_metadata(audio)]
+    if audio.get("status") == "connected":
+        channel_map = audio.get("channel_map") or []
+        if channel_map:
+            lines.append("channels:")
+            lines.extend(f"- ch{index}: {name}" for index, name in enumerate(channel_map))
+    error = audio.get("error")
+    if error:
+        lines.append(f"error: {error}")
+    return "\n".join(lines)
+
+
+def audio_playback_metadata(record: dict[str, Any]) -> dict[str, Any]:
+    metadata = dict(record.get("metadata") or {})
+    for key in ("sample_rate", "channels", "frames"):
+        if record.get(key) is not None:
+            metadata[key] = record.get(key)
+    if "chunk_index" not in metadata:
+        metadata["chunk_index"] = record.get("seq") or 0
+    if "sample_offset" not in metadata:
+        metadata["sample_offset"] = 0
+    metadata["capture_status"] = "playback"
+    return metadata
+
+
+def audio_for_output_channels(audio: np.ndarray, output_channels: int) -> np.ndarray:
+    array = np.asarray(audio)
+    if array.ndim == 0:
+        array = array.reshape(1, 1)
+    elif array.ndim == 1:
+        array = array.reshape(-1, 1)
+    elif array.ndim > 2:
+        array = array.reshape(array.shape[0], -1)
+
+    if array.dtype != np.int16:
+        array = np.clip(array, -32768, 32767).astype(np.int16)
+
+    output_channels = max(1, int(output_channels))
+    input_channels = int(array.shape[1])
+    if input_channels == output_channels:
+        return np.ascontiguousarray(array)
+    if output_channels == 1:
+        return np.ascontiguousarray(array[:, :1])
+    if input_channels == 1:
+        return np.ascontiguousarray(np.repeat(array, output_channels, axis=1))
+    if input_channels == 2 and output_channels == 2:
+        return np.ascontiguousarray(array)
+    if output_channels == 2:
+        # reSpeaker recordings expose the processed/listenable channel first; duplicate it to stereo.
+        return np.ascontiguousarray(np.repeat(array[:, :1], 2, axis=1))
+    if input_channels > output_channels:
+        return np.ascontiguousarray(array[:, :output_channels])
+
+    repeats = math.ceil(output_channels / input_channels)
+    return np.ascontiguousarray(np.tile(array, (1, repeats))[:, :output_channels])
+
+
+def resample_audio_linear(audio: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+    if source_rate <= 0 or target_rate <= 0 or source_rate == target_rate or audio.shape[0] == 0:
+        return audio
+
+    frame_count = int(audio.shape[0])
+    target_frame_count = max(1, int(round(frame_count * target_rate / source_rate)))
+    if frame_count == 1:
+        return np.repeat(audio, target_frame_count, axis=0)
+
+    source_x = np.arange(frame_count, dtype=np.float64)
+    target_x = np.linspace(0, frame_count - 1, target_frame_count, dtype=np.float64)
+    output = np.empty((target_frame_count, audio.shape[1]), dtype=np.float64)
+    float_audio = audio.astype(np.float64, copy=False)
+    for channel in range(audio.shape[1]):
+        output[:, channel] = np.interp(target_x, source_x, float_audio[:, channel])
+    return np.clip(np.rint(output), -32768, 32767).astype(np.int16)
+
+
 def sample_base(message: Any, sample_type: str, stream: str) -> dict[str, Any]:
     ts_device_ns, ts_host_ns = message_timestamps(message)
     return {
@@ -652,6 +893,7 @@ class RecordingSession:
         config: ViewerConfig,
         device_metadata: dict[str, Any],
         calibration: dict[str, Any] | None,
+        audio_metadata: dict[str, Any] | None = None,
     ) -> None:
         root_dir = Path(root_dir)
         root_dir.mkdir(parents=True, exist_ok=True)
@@ -662,23 +904,29 @@ class RecordingSession:
         self.streams_dir = self.path / "streams"
         for stream in FRAME_STREAMS:
             (self.streams_dir / stream).mkdir(parents=True, exist_ok=True)
+        for stream in AUDIO_STREAMS:
+            (self.streams_dir / stream).mkdir(parents=True, exist_ok=True)
 
         self.started_at_utc = started.isoformat()
         self.started_monotonic_ns = time.monotonic_ns()
         self.config = config
         self.device_metadata = device_metadata
         self.calibration = calibration
+        self.audio_metadata = audio_metadata or {"status": "not_checked", "label": "Mic array: not checked"}
         self.lock = threading.Lock()
         self.frame_counts = {stream: 0 for stream in FRAME_STREAMS}
-        self.drop_counts: dict[str, int] = {stream: 0 for stream in FRAME_STREAMS}
+        self.audio_counts = {stream: 0 for stream in AUDIO_STREAMS}
+        self.drop_counts: dict[str, int] = {stream: 0 for stream in FRAME_STREAMS | AUDIO_STREAMS}
         self._stream_timestamps_ns: dict[str, list[int | None]] = {stream: [] for stream in FRAME_STREAMS}
         self._stream_sequences: dict[str, list[int | None]] = {stream: [] for stream in FRAME_STREAMS}
+        self._audio_timestamps_ns: dict[str, list[int | None]] = {stream: [] for stream in AUDIO_STREAMS}
         self.event_count = 0
         self.closed = False
 
         self.events_file = (self.path / "events.jsonl").open("a", encoding="utf-8")
         self.imu_file = (self.path / "imu.jsonl").open("a", encoding="utf-8")
         self.system_file = (self.path / "system.jsonl").open("a", encoding="utf-8")
+        self.audio_file = (self.path / "audio.jsonl").open("a", encoding="utf-8")
         self._write_metadata(status="recording")
 
     def _frame_stream_names(self) -> list[str]:
@@ -701,6 +949,15 @@ class RecordingSession:
         return {
             stream: summarize_sequence_gaps(self._stream_sequences.get(stream, []))
             for stream in self._frame_stream_names()
+        }
+
+    def _audio_stats(self) -> dict[str, Any]:
+        return {
+            stream: summarize_stream_timing(
+                self.audio_counts.get(stream, 0),
+                self._audio_timestamps_ns.get(stream, []),
+            )
+            for stream in sorted(AUDIO_STREAMS)
         }
 
     def _write_metadata(self, status: str) -> None:
@@ -726,17 +983,23 @@ class RecordingSession:
             },
             "device": self.device_metadata,
             "calibration": self.calibration,
+            "audio": self.audio_metadata,
             "frame_counts": dict(self.frame_counts),
+            "audio_counts": dict(self.audio_counts),
             "drop_counts": dict(self.drop_counts),
             "stream_stats": self._stream_stats(),
             "seq_gap_stats": self._seq_gap_stats(),
+            "audio_stats": self._audio_stats(),
             "event_count": self.event_count,
             "streams": sorted(FRAME_STREAMS),
+            "audio_streams": sorted(AUDIO_STREAMS),
             "storage": {
                 "frames": "streams/<stream>/<counter>_seq<sequence>.npy",
+                "audio": "streams/respeaker_audio/<counter>_chunk<chunk_index>.npy",
                 "timeline": "events.jsonl",
                 "imu": "imu.jsonl",
                 "system": "system.jsonl",
+                "audio_events": "audio.jsonl",
             },
         }
         (self.path / "metadata.json").write_text(
@@ -747,6 +1010,8 @@ class RecordingSession:
     def record(self, sample: StreamSample) -> None:
         if sample.type == "frame":
             self._record_frame(sample)
+        elif sample.type == "audio":
+            self._record_audio(sample)
         elif sample.type == "imu":
             self._record_imu(sample)
         elif sample.type == "system":
@@ -783,6 +1048,33 @@ class RecordingSession:
             write_json_line(self.events_file, event)
             self._stream_timestamps_ns.setdefault(stream, []).append(sample.ts_device_ns)
             self._stream_sequences.setdefault(stream, []).append(sample.sequence_num)
+            self.event_count += 1
+
+    def _record_audio(self, sample: StreamSample) -> None:
+        audio = np.asarray(sample.payload)
+        stream = sample.stream
+        with self.lock:
+            index = self.audio_counts.get(stream, 0) + 1
+            self.audio_counts[stream] = index
+            chunk_index = int(sample.metadata.get("chunk_index") or index)
+            payload_path = Path("streams") / stream / f"{index:08d}_chunk{chunk_index}.npy"
+            np.save(self.path / payload_path, audio)
+            event = self._base_event(sample)
+            event.update(
+                {
+                    "payload_path": str(payload_path),
+                    "shape": list(audio.shape),
+                    "dtype": str(audio.dtype),
+                    "frames": int(audio.shape[0]) if audio.ndim >= 1 else 0,
+                    "sample_rate": sample.metadata.get("sample_rate"),
+                    "channels": sample.metadata.get("channels"),
+                }
+            )
+            write_json_line(self.events_file, event)
+            write_json_line(self.audio_file, event)
+            self._audio_timestamps_ns.setdefault(stream, []).append(
+                sample.metadata.get("chunk_start_host_ns", sample.host_received_ns)
+            )
             self.event_count += 1
 
     def _record_imu(self, sample: StreamSample) -> None:
@@ -824,6 +1116,7 @@ class RecordingSession:
             self.events_file.close()
             self.imu_file.close()
             self.system_file.close()
+            self.audio_file.close()
             self.closed = True
 
 
@@ -864,6 +1157,209 @@ class RecorderThread(threading.Thread):
         self.stop_requested.set()
 
 
+class AudioCaptureThread(threading.Thread):
+    def __init__(self, recorder: RecorderThread, audio_metadata: dict[str, Any], events: queue.Queue[dict[str, Any]]) -> None:
+        super().__init__(daemon=True)
+        self.recorder = recorder
+        self.audio_metadata = audio_metadata
+        self.events = events
+        self.stop_requested = threading.Event()
+        self.chunk_index = 0
+        self.sample_offset = 0
+
+    def stop(self) -> None:
+        self.stop_requested.set()
+
+    def emit(self, event: dict[str, Any]) -> None:
+        try:
+            self.events.put_nowait(event)
+        except queue.Full:
+            pass
+
+    def run(self) -> None:
+        if sd is None:
+            self.emit({"type": "audio_status", "audio": {"status": "unavailable", "label": "Mic array: unavailable (sounddevice missing)"}})
+            return
+        try:
+            self._run_stream()
+        except Exception as exc:  # noqa: BLE001 - optional audio capture must surface errors without stopping video.
+            error_metadata = dict(self.audio_metadata)
+            error_metadata.update({"status": "error", "label": "Mic array: capture error", "error": f"{type(exc).__name__}: {exc}"})
+            self.emit({"type": "audio_status", "audio": error_metadata})
+
+    def _run_stream(self) -> None:
+        device_index = int(self.audio_metadata["index"])
+        sample_rate = int(self.audio_metadata["sample_rate"])
+        channels = int(self.audio_metadata["channels"])
+        chunk_seconds = max(0.05, float(self.audio_metadata.get("chunk_seconds") or 0.5))
+        blocksize = max(1, int(sample_rate * chunk_seconds))
+
+        def callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            audio = np.asarray(indata, dtype=np.int16).copy()
+            host_received_ns = time.monotonic_ns()
+            duration_ns = int(frames / sample_rate * 1_000_000_000)
+            chunk_start_host_ns = host_received_ns - duration_ns
+            self.chunk_index += 1
+            metadata = {
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "frames": int(frames),
+                "chunk_index": self.chunk_index,
+                "sample_offset": self.sample_offset,
+                "chunk_start_host_ns": chunk_start_host_ns,
+                "chunk_end_host_ns": host_received_ns,
+                "portaudio_input_adc_time": getattr(time_info, "inputBufferAdcTime", None),
+                "portaudio_current_time": getattr(time_info, "currentTime", None),
+                "capture_status": str(status) if status else "",
+            }
+            self.sample_offset += int(frames)
+            sample = StreamSample(
+                type="audio",
+                stream=AUDIO_STREAM,
+                sequence_num=self.chunk_index,
+                ts_device_ns=None,
+                ts_host_ns=chunk_start_host_ns,
+                host_received_ns=host_received_ns,
+                payload=audio,
+                metadata=metadata,
+            )
+            self.recorder.submit(sample)
+            self.emit(audio_monitor_event_from_chunk(audio, metadata, host_received_ns))
+
+        with sd.InputStream(
+            device=device_index,
+            samplerate=sample_rate,
+            channels=channels,
+            dtype="int16",
+            blocksize=blocksize,
+            callback=callback,
+        ):
+            self.emit({"type": "audio_status", "audio": self.audio_metadata})
+            while not self.stop_requested.is_set():
+                time.sleep(0.05)
+
+
+class SoundDevicePlaybackAudioSink:
+    def __init__(self, events: queue.Queue[dict[str, Any]]) -> None:
+        self.events = events
+        self.chunks: queue.Queue[tuple[np.ndarray, dict[str, Any]]] = queue.Queue(maxsize=8)
+        self.stop_requested = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.stream: Any | None = None
+        self.output_channels = 0
+        self.output_sample_rate = 0
+        self.disabled = False
+        self.metadata: dict[str, Any] = {}
+
+    def emit(self, event: dict[str, Any]) -> None:
+        try:
+            self.events.put_nowait(event)
+        except queue.Full:
+            pass
+
+    def start(self, metadata: dict[str, Any]) -> None:
+        self.metadata = dict(metadata or {})
+        if sd is None:
+            self.disabled = True
+            self.emit(
+                {
+                    "type": "state",
+                    "state": "warning",
+                    "message": "Playback audio unavailable: Python package sounddevice is not installed",
+                }
+            )
+            return
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    def write(self, audio: np.ndarray, record: dict[str, Any]) -> None:
+        if self.disabled or self.stop_requested.is_set():
+            return
+        try:
+            self.chunks.put_nowait((np.asarray(audio).copy(), dict(record)))
+        except queue.Full:
+            self.emit({"type": "state", "state": "warning", "message": "Playback audio queue full; dropping audio chunk"})
+
+    def stop(self) -> None:
+        self.stop_requested.set()
+        worker = self.worker
+        if worker is not None:
+            worker.join(timeout=2)
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:  # noqa: BLE001 - playback shutdown should be best-effort.
+                pass
+            self.stream = None
+
+    def _run(self) -> None:
+        while not self.stop_requested.is_set() or not self.chunks.empty():
+            try:
+                audio, record = self.chunks.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            try:
+                self._write_chunk(audio, record)
+            except Exception as exc:  # noqa: BLE001 - keep GUI playback alive if audio output fails.
+                self.disabled = True
+                self.emit({"type": "state", "state": "warning", "message": f"Playback audio stopped: {type(exc).__name__}: {exc}"})
+                self._close_stream()
+            finally:
+                self.chunks.task_done()
+            if self.disabled:
+                break
+        self._close_stream()
+
+    def _write_chunk(self, audio: np.ndarray, record: dict[str, Any]) -> None:
+        metadata = audio_playback_metadata(record)
+        source_sample_rate = int(metadata.get("sample_rate") or self.metadata.get("sample_rate") or 16000)
+        self._ensure_stream(source_sample_rate)
+        output = audio_for_output_channels(audio, self.output_channels)
+        output = resample_audio_linear(output, source_sample_rate, self.output_sample_rate)
+        self.stream.write(output)
+
+    def _ensure_stream(self, source_sample_rate: int) -> None:
+        if self.stream is not None:
+            return
+        if sd is None:
+            raise RuntimeError("sounddevice is not installed")
+
+        output_channels = 1
+        output_sample_rate = source_sample_rate
+        default_sample_rate = 0
+        try:
+            output_device = sd.query_devices(kind="output")
+            output_channels = min(2, max(1, int(output_device.get("max_output_channels") or 1)))
+            default_sample_rate = int(output_device.get("default_samplerate") or 0)
+        except Exception:
+            output_device = None
+
+        try:
+            sd.check_output_settings(channels=output_channels, samplerate=output_sample_rate, dtype="int16")
+        except Exception:
+            if default_sample_rate <= 0 or default_sample_rate == output_sample_rate:
+                raise
+            sd.check_output_settings(channels=output_channels, samplerate=default_sample_rate, dtype="int16")
+            output_sample_rate = default_sample_rate
+
+        self.output_channels = output_channels
+        self.output_sample_rate = output_sample_rate
+        self.stream = sd.OutputStream(samplerate=output_sample_rate, channels=output_channels, dtype="int16")
+        self.stream.start()
+
+    def _close_stream(self) -> None:
+        stream = self.stream
+        self.stream = None
+        if stream is None:
+            return
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class DepthAIWorker(threading.Thread):
     def __init__(self, config: ViewerConfig, events: queue.Queue[dict[str, Any]]) -> None:
         super().__init__(daemon=True)
@@ -879,6 +1375,8 @@ class DepthAIWorker(threading.Thread):
         self._recording_start_root: Path | None = None
         self._recording_stop_requested = False
         self.recorder: RecorderThread | None = None
+        self.audio_capture: AudioCaptureThread | None = None
+        self.audio_metadata = collect_audio_device_metadata(config)
 
     def stop(self) -> None:
         self.stop_requested.set()
@@ -903,6 +1401,7 @@ class DepthAIWorker(threading.Thread):
             "path": str(session.path),
             "elapsed": elapsed,
             "frame_counts": dict(session.frame_counts),
+            "audio_counts": dict(session.audio_counts),
             "drop_counts": dict(session.drop_counts),
             "queued": recorder.samples.qsize(),
             "write_errors": list(recorder.write_errors),
@@ -975,8 +1474,11 @@ class DepthAIWorker(threading.Thread):
 
         with dai.Device(pipeline) as device:
             metadata = collect_device_metadata(device, imu_enabled=enable_imu)
+            self.audio_metadata = collect_audio_device_metadata(self.config)
+            metadata["audio"] = self.audio_metadata
             calibration = collect_calibration_metadata(device)
             self.emit({"type": "metadata", "metadata": metadata})
+            self.emit({"type": "audio_status", "audio": self.audio_metadata})
             self.emit({"type": "state", "state": "running", "message": "Streaming"})
 
             queues = {
@@ -1016,9 +1518,16 @@ class DepthAIWorker(threading.Thread):
             self._stop_recorder()
         if start_root is not None and self.recorder is None:
             try:
-                session = RecordingSession(start_root, self.config, metadata, calibration)
+                self.audio_metadata = collect_audio_device_metadata(self.config)
+                metadata = dict(metadata)
+                metadata["audio"] = self.audio_metadata
+                self.emit({"type": "audio_status", "audio": self.audio_metadata})
+                session = RecordingSession(start_root, self.config, metadata, calibration, self.audio_metadata)
                 self.recorder = RecorderThread(session)
                 self.recorder.start()
+                if self.audio_metadata.get("status") == "connected":
+                    self.audio_capture = AudioCaptureThread(self.recorder, self.audio_metadata, self.events)
+                    self.audio_capture.start()
                 self.emit({"type": "recording", "state": "started", "path": str(session.path)})
             except Exception as exc:  # noqa: BLE001 - GUI must show recording start errors.
                 self.emit({"type": "recording", "state": "error", "message": f"{type(exc).__name__}: {exc}"})
@@ -1027,6 +1536,11 @@ class DepthAIWorker(threading.Thread):
         recorder = self.recorder
         if recorder is None:
             return
+        audio_capture = self.audio_capture
+        if audio_capture is not None:
+            audio_capture.stop()
+            audio_capture.join(timeout=2)
+            self.audio_capture = None
         recorder.stop()
         recorder.join(timeout=5)
         stats = self.recording_stats()
@@ -1409,6 +1923,10 @@ def playback_event_to_gui(session_path: Path, record: dict[str, Any], max_depth_
 
 
 def playback_timestamp_ns(record: dict[str, Any]) -> int | None:
+    if record.get("type") == "audio":
+        chunk_start_host_ns = (record.get("metadata") or {}).get("chunk_start_host_ns")
+        if chunk_start_host_ns is not None:
+            return int(chunk_start_host_ns)
     for key in ("host_received_ns", "ts_host_ns", "ts_device_ns"):
         value = record.get(key)
         if value is not None:
@@ -1417,12 +1935,22 @@ def playback_timestamp_ns(record: dict[str, Any]) -> int | None:
 
 
 class PlaybackWorker(threading.Thread):
-    def __init__(self, session_path: Path, events: queue.Queue[dict[str, Any]], max_depth_mm: int, speed: float = 1.0) -> None:
+    def __init__(
+        self,
+        session_path: Path,
+        events: queue.Queue[dict[str, Any]],
+        max_depth_mm: int,
+        speed: float = 1.0,
+        play_audio: bool = True,
+        audio_sink_factory: Any | None = None,
+    ) -> None:
         super().__init__(daemon=True)
         self.session_path = Path(session_path)
         self.events = events
         self.max_depth_mm = max_depth_mm
         self.speed = max(0.01, speed)
+        self.play_audio = play_audio
+        self.audio_sink_factory = audio_sink_factory
         self.stop_requested = threading.Event()
         self.pause_requested = threading.Event()
 
@@ -1455,34 +1983,66 @@ class PlaybackWorker(threading.Thread):
             return
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         device_metadata = metadata.get("device") or {"name": "Playback", "mxid": self.session_path.name, "usb_label": "recorded", "usb_speed": "UNKNOWN", "imu_enabled": True, "cameras": []}
+        device_metadata = dict(device_metadata)
+        audio_metadata = metadata.get("audio") or device_metadata.get("audio") or {}
+        if audio_metadata:
+            device_metadata["audio"] = audio_metadata
         self.emit({"type": "metadata", "metadata": device_metadata})
         self.emit({"type": "state", "state": "playback", "message": f"Playing {self.session_path.name}"})
 
-        records = [record for record in read_jsonl(events_path) if record.get("type") in {"frame", "imu", "system"}]
-        previous_ts = None
-        for record in records:
-            if self.stop_requested.is_set():
-                break
-            while self.pause_requested.is_set() and not self.stop_requested.is_set():
-                time.sleep(0.05)
-            if self.stop_requested.is_set():
-                break
-            ts = playback_timestamp_ns(record)
-            if previous_ts is not None and ts is not None:
-                delay = max(0.0, (int(ts) - int(previous_ts)) / 1_000_000_000 / self.speed)
-                if delay:
-                    deadline = time.monotonic() + delay
-                    while not self.stop_requested.is_set() and not self.pause_requested.is_set():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        time.sleep(min(0.02, remaining))
-            if ts is not None:
-                previous_ts = ts
-            gui_event = playback_event_to_gui(self.session_path, record, self.max_depth_mm)
-            if gui_event is not None:
-                self.emit(gui_event)
+        audio_sink = None
+        if self.play_audio:
+            factory = self.audio_sink_factory or (lambda events: SoundDevicePlaybackAudioSink(events))
+            audio_sink = factory(self.events)
+            audio_sink.start(audio_metadata)
+
+        try:
+            records = [
+                (index, record)
+                for index, record in enumerate(read_jsonl(events_path))
+                if record.get("type") in {"frame", "imu", "system", "audio"}
+            ]
+            records.sort(key=lambda item: (playback_timestamp_ns(item[1]) is None, playback_timestamp_ns(item[1]) or 0, item[0]))
+            previous_ts = None
+            for _index, record in records:
+                if self.stop_requested.is_set():
+                    break
+                while self.pause_requested.is_set() and not self.stop_requested.is_set():
+                    time.sleep(0.05)
+                if self.stop_requested.is_set():
+                    break
+                ts = playback_timestamp_ns(record)
+                if previous_ts is not None and ts is not None:
+                    delay = max(0.0, (int(ts) - int(previous_ts)) / 1_000_000_000 / self.speed)
+                    if delay:
+                        deadline = time.monotonic() + delay
+                        while not self.stop_requested.is_set() and not self.pause_requested.is_set():
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            time.sleep(min(0.02, remaining))
+                if ts is not None:
+                    previous_ts = ts
+                if record.get("type") == "audio":
+                    self._play_audio_record(record, audio_sink)
+                    continue
+                gui_event = playback_event_to_gui(self.session_path, record, self.max_depth_mm)
+                if gui_event is not None:
+                    self.emit(gui_event)
+        finally:
+            if audio_sink is not None:
+                audio_sink.stop()
         self.emit({"type": "state", "state": "done", "message": "Playback finished"})
+
+    def _play_audio_record(self, record: dict[str, Any], audio_sink: Any | None) -> None:
+        payload_path = record.get("payload_path")
+        if not payload_path:
+            return
+        audio = np.load(self.session_path / payload_path)
+        metadata = audio_playback_metadata(record)
+        self.emit(audio_monitor_event_from_chunk(audio, metadata, int(record.get("host_received_ns") or time.monotonic_ns())))
+        if audio_sink is not None:
+            audio_sink.write(audio, record)
 
 
 class OakViewerApp:
@@ -1495,6 +2055,7 @@ class OakViewerApp:
         self.session_picker: tk.Toplevel | None = None
         self._last_frame_render: dict[str, float] = {}
         self._closing = False
+        self.initial_audio_metadata = collect_audio_device_metadata(config)
 
         self.root.title("OAK-D Lite Data Viewer")
         self.root.geometry("1320x920")
@@ -1504,6 +2065,7 @@ class OakViewerApp:
         self.state_var = tk.StringVar(value="Idle")
         self.usb_var = tk.StringVar(value="USB: unknown")
         self.device_var = tk.StringVar(value="Device: not connected")
+        self.audio_var = tk.StringVar(value=format_audio_metadata(self.initial_audio_metadata))
         self.recording_var = tk.StringVar(value="Recording: off")
         self.playback_var = tk.StringVar(value="Playback: no session")
 
@@ -1552,6 +2114,7 @@ class OakViewerApp:
         self.usb_label = tk.Label(status, textvariable=self.usb_var, foreground="#d7dce1", background=self.root.cget("background"))
         self.usb_label.pack(side="left", padx=(0, 16))
         ttk.Label(status, textvariable=self.device_var).pack(side="left")
+        ttk.Label(status, textvariable=self.audio_var).pack(side="left", padx=(16, 0))
         ttk.Label(status, textvariable=self.recording_var).pack(side="left", padx=(16, 0))
         ttk.Label(status, textvariable=self.playback_var).pack(side="left", padx=(16, 0))
 
@@ -1588,9 +2151,11 @@ class OakViewerApp:
         side.grid_propagate(False)
 
         self.device_text = self._text_block(side, "Device", height=12)
+        self.audio_text = self._text_block(side, "Mic Array", height=7)
         self.imu_text = self._text_block(side, "IMU", height=6)
         self.system_text = self._text_block(side, "System", height=7)
         self.summary_text = self._text_block(side, "Streams", height=8)
+        self.set_text(self.audio_text, audio_status_monitor_text(self.initial_audio_metadata))
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-r>", lambda _event: self.start_recording())
@@ -1732,7 +2297,12 @@ class OakViewerApp:
             return
         if self.worker and self.worker.is_alive():
             self.worker.stop()
-        self.worker = PlaybackWorker(self.playback_session, self.events, self.config.max_depth_mm)
+        self.worker = PlaybackWorker(
+            self.playback_session,
+            self.events,
+            self.config.max_depth_mm,
+            play_audio=self.config.enable_audio,
+        )
         self.worker.start()
 
     def pause_playback(self) -> None:
@@ -1761,6 +2331,7 @@ class OakViewerApp:
         latest_imu: dict[str, Any] | None = None
         latest_system: dict[str, Any] | None = None
         latest_summary: dict[str, Any] | None = None
+        latest_audio_monitor: dict[str, Any] | None = None
         immediate: list[dict[str, Any]] = []
 
         for event in events:
@@ -1773,6 +2344,8 @@ class OakViewerApp:
                 latest_system = event
             elif event_type == "summary":
                 latest_summary = event
+            elif event_type == "audio_monitor":
+                latest_audio_monitor = event
             else:
                 immediate.append(event)
 
@@ -1788,6 +2361,8 @@ class OakViewerApp:
             self.handle_event(latest_system)
         if latest_summary is not None:
             self.handle_event(latest_summary)
+        if latest_audio_monitor is not None:
+            self.handle_event(latest_audio_monitor)
 
     def handle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
@@ -1815,6 +2390,10 @@ class OakViewerApp:
             self.state_var.set(f"{state}: {message}" if message else state)
         elif event_type == "recording":
             self.update_recording_status(event)
+        elif event_type == "audio_status":
+            self.update_audio_status(event.get("audio") or {})
+        elif event_type == "audio_monitor":
+            self.set_text(self.audio_text, event.get("text") or audio_monitor_text(event))
 
     def should_render_frame(self, stream: str, source: str | None = None) -> bool:
         now = time.monotonic()
@@ -1836,7 +2415,9 @@ class OakViewerApp:
             drops = sum((stats.get("drop_counts") or {}).values())
             elapsed = float(stats.get("elapsed") or 0.0)
             queued = int(stats.get("queued") or 0)
-            self.recording_var.set(f"Recording: {elapsed:0.0f}s drops={drops} q={queued}")
+            audio_chunks = sum((stats.get("audio_counts") or {}).values())
+            audio_part = f" audio={audio_chunks}" if audio_chunks else ""
+            self.recording_var.set(f"Recording: {elapsed:0.0f}s drops={drops} q={queued}{audio_part}")
         elif state == "stopped":
             self.recording_var.set(f"Recording: saved {Path(path).name if path else ''}")
         elif state == "error":
@@ -1844,6 +2425,7 @@ class OakViewerApp:
 
     def update_metadata(self, metadata: dict[str, Any]) -> None:
         self.device_var.set(f"Device: {metadata.get('name')} / {metadata.get('mxid')}")
+        self.update_audio_status(metadata.get("audio") or {})
         usb_speed = metadata.get("usb_speed", "UNKNOWN")
         self.usb_var.set(f"USB: {metadata.get('usb_label')}")
         if usb_speed == "HIGH":
@@ -1864,6 +2446,7 @@ class OakViewerApp:
             f"imu model: {metadata.get('imu_model')}",
             f"imu stream: {'enabled' if metadata.get('imu_enabled') else 'unavailable'}",
             f"bootloader: {metadata.get('bootloader')}",
+            f"mic array: {format_audio_metadata(metadata.get('audio') or {})}",
             "",
             "cameras:",
         ]
@@ -1873,6 +2456,10 @@ class OakViewerApp:
                 f"{camera['size']} [{camera['types']}] autofocus={camera['autofocus']}"
             )
         self.set_text(self.device_text, "\n".join(lines))
+
+    def update_audio_status(self, audio: dict[str, Any]) -> None:
+        self.audio_var.set(format_audio_metadata(audio))
+        self.set_text(self.audio_text, audio_status_monitor_text(audio))
 
     def set_text(self, widget: tk.Text, value: str) -> None:
         widget.configure(state="normal")
@@ -1911,6 +2498,7 @@ def run_smoke(config: ViewerConfig) -> int:
             saw_metadata = True
             metadata = event["metadata"]
             print(f"device={metadata.get('name')} mxid={metadata.get('mxid')} usb={metadata.get('usb_label')}")
+            print(format_audio_metadata(metadata.get("audio") or {}))
             print(
                 f"imu={'enabled' if metadata.get('imu_enabled') else 'unavailable'} "
                 f"model={metadata.get('imu_model')}"
@@ -1957,6 +2545,7 @@ def run_record_smoke(config: ViewerConfig) -> int:
         elif event.get("type") == "metadata":
             metadata = event["metadata"]
             print(f"device={metadata.get('name')} mxid={metadata.get('mxid')} usb={metadata.get('usb_label')}")
+            print(format_audio_metadata(metadata.get("audio") or {}))
         elif event.get("type") == "frame":
             frame_counts[event["stream"]] += 1
         elif event.get("type") == "recording":
@@ -1990,8 +2579,10 @@ def run_record_smoke(config: ViewerConfig) -> int:
         return 6
     recorded_events = read_jsonl(events_path)
     frame_events = [event for event in recorded_events if event.get("type") == "frame"]
+    audio_events = [event for event in recorded_events if event.get("type") == "audio"]
     print(f"recorded_session={session_path}")
     print(f"recorded_frame_events={len(frame_events)}")
+    print(f"recorded_audio_events={len(audio_events)}")
     return 0 if frame_events else 7
 
 
@@ -2000,35 +2591,48 @@ def run_playback_smoke(config: ViewerConfig) -> int:
         return 2
     session_path = Path(config.playback_smoke_path)
     events: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1000)
-    worker = PlaybackWorker(session_path, events, config.max_depth_mm, speed=1000.0)
-    worker.start()
-    worker.join(timeout=20)
-    if worker.is_alive():
-        worker.stop()
-        worker.join(timeout=3)
-        return 3
+    worker = PlaybackWorker(session_path, events, config.max_depth_mm, speed=1000.0, play_audio=False)
 
     saw_metadata = False
     frame_counts = {name: 0 for name in STREAM_TITLES}
     telemetry_counts = {"imu": 0, "system": 0}
+    audio_monitor_count = 0
     states = []
     saw_error = False
-    while not events.empty():
-        event = events.get_nowait()
+
+    def handle_smoke_event(event: dict[str, Any]) -> None:
+        nonlocal saw_metadata, audio_monitor_count, saw_error
         if event.get("type") == "metadata":
             saw_metadata = True
         elif event.get("type") == "frame":
             frame_counts[event["stream"]] += 1
         elif event.get("type") in telemetry_counts:
             telemetry_counts[event["type"]] += 1
+        elif event.get("type") == "audio_monitor":
+            audio_monitor_count += 1
         elif event.get("type") == "state":
             states.append(f"{event.get('state')}: {event.get('message')}")
             if event.get("state") == "error":
                 saw_error = True
+
+    worker.start()
+    deadline = time.monotonic() + 20.0
+    while worker.is_alive() and time.monotonic() < deadline:
+        try:
+            handle_smoke_event(events.get(timeout=0.05))
+        except queue.Empty:
+            continue
+    if worker.is_alive():
+        worker.stop()
+        worker.join(timeout=3)
+        return 3
+    while not events.empty():
+        handle_smoke_event(events.get_nowait())
     for state in states:
         print(state)
     print("frames=" + ", ".join(f"{name}:{count}" for name, count in frame_counts.items()))
     print("telemetry=" + ", ".join(f"{name}:{count}" for name, count in telemetry_counts.items()))
+    print(f"audio_monitor_events={audio_monitor_count}")
     if not saw_metadata:
         return 4
     if saw_error:
@@ -2040,16 +2644,21 @@ def run_playback_smoke(config: ViewerConfig) -> int:
 
 def parse_args() -> ViewerConfig:
     parser = argparse.ArgumentParser(description="Display OAK-D Lite RGB, stereo, depth, IMU, system, and USB data.")
-    parser.add_argument("--fps", type=float, default=10.0)
+    parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--rgb-width", type=int, default=640)
     parser.add_argument("--rgb-height", type=int, default=360)
     parser.add_argument("--stereo-decimation-factor", type=int, default=1)
     parser.add_argument("--max-depth-mm", type=int, default=8000)
     parser.add_argument("--queue-size", type=int, default=4)
     parser.add_argument("--no-imu", action="store_true")
-    parser.add_argument("--display-fps", type=float, default=10.0)
+    parser.add_argument("--display-fps", type=float, default=30.0)
     parser.add_argument("--playback-display-fps", type=float, default=10.0)
     parser.add_argument("--telemetry-fps", type=float, default=4.0)
+    parser.add_argument("--no-audio", action="store_true")
+    parser.add_argument("--audio-device-substring", default="reSpeaker XVF3800")
+    parser.add_argument("--audio-sample-rate", type=int, default=16000)
+    parser.add_argument("--audio-channels", type=int, default=0)
+    parser.add_argument("--audio-chunk-seconds", type=float, default=0.5)
     parser.add_argument("--auto-start", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--record-smoke", action="store_true")
@@ -2060,6 +2669,12 @@ def parse_args() -> ViewerConfig:
         parser.error("--rgb-width and --rgb-height must be positive")
     if args.stereo_decimation_factor < 1 or args.stereo_decimation_factor > 4:
         parser.error("--stereo-decimation-factor must be between 1 and 4")
+    if args.audio_sample_rate <= 0:
+        parser.error("--audio-sample-rate must be positive")
+    if args.audio_channels < 0:
+        parser.error("--audio-channels must be zero for auto or a positive channel count")
+    if args.audio_chunk_seconds <= 0:
+        parser.error("--audio-chunk-seconds must be positive")
     return ViewerConfig(
         fps=args.fps,
         rgb_width=args.rgb_width,
@@ -2071,6 +2686,11 @@ def parse_args() -> ViewerConfig:
         display_fps=args.display_fps,
         playback_display_fps=args.playback_display_fps,
         telemetry_fps=args.telemetry_fps,
+        enable_audio=not args.no_audio,
+        audio_device_substring=args.audio_device_substring,
+        audio_sample_rate=args.audio_sample_rate,
+        audio_channels=args.audio_channels,
+        audio_chunk_seconds=args.audio_chunk_seconds,
         auto_start=args.auto_start,
         smoke_seconds=args.seconds if args.smoke else 0.0,
         record_smoke_seconds=args.seconds if args.record_smoke else 0.0,

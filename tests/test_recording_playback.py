@@ -2,6 +2,7 @@ import json
 import queue
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +14,11 @@ from oak_d_lite_viewer import (
     RecordingSession,
     StreamSample,
     ViewerConfig,
+    audio_monitor_event_from_chunk,
+    audio_monitor_text,
     configure_stereo_depth,
     list_recording_sessions,
+    parse_args,
     playback_event_to_gui,
     read_jsonl,
 )
@@ -33,7 +37,64 @@ def make_sample(stream: str, payload: object, seq: int, metadata: dict | None = 
     )
 
 
+def make_audio_sample(payload: object, seq: int, metadata: dict | None = None) -> StreamSample:
+    return StreamSample(
+        type="audio",
+        stream="respeaker_audio",
+        sequence_num=seq,
+        ts_device_ns=None,
+        ts_host_ns=seq * 100_000_000 + 1_000,
+        host_received_ns=seq * 100_000_000 + 2_000,
+        payload=payload,
+        metadata=metadata or {},
+    )
+
+
 class RecordingPlaybackTests(unittest.TestCase):
+    def test_default_live_capture_and_display_fps_are_30(self) -> None:
+        self.assertEqual(ViewerConfig().fps, 30.0)
+        self.assertEqual(ViewerConfig().display_fps, 30.0)
+
+        with mock.patch("sys.argv", ["oak_d_lite_viewer.py"]):
+            config = parse_args()
+        self.assertEqual(config.fps, 30.0)
+        self.assertEqual(config.display_fps, 30.0)
+
+    def test_audio_monitor_event_reports_chunk_levels_and_status(self) -> None:
+        audio = np.array(
+            [
+                [0, 1000, -1000, 2000, -2000, 3000],
+                [0, -1000, 1000, -2000, 2000, -3000],
+            ],
+            dtype=np.int16,
+        )
+        metadata = {
+            "sample_rate": 16000,
+            "channels": 6,
+            "frames": 2,
+            "chunk_index": 4,
+            "sample_offset": 6,
+            "capture_status": "",
+        }
+
+        event = audio_monitor_event_from_chunk(audio, metadata, host_received_ns=123)
+
+        self.assertEqual(event["type"], "audio_monitor")
+        self.assertEqual(event["stream"], "respeaker_audio")
+        self.assertEqual(event["chunk_index"], 4)
+        self.assertEqual(event["sample_offset"], 8)
+        self.assertEqual(event["frames"], 2)
+        self.assertEqual(event["sample_rate"], 16000)
+        self.assertEqual(event["channels"], 6)
+        self.assertEqual(len(event["rms"]), 6)
+        self.assertEqual(event["peak"], [0, 1000, 1000, 2000, 2000, 3000])
+        text = audio_monitor_text(event)
+        self.assertIn("receiving", text)
+        self.assertIn("chunk: 4", text)
+        self.assertIn("frames: 2", text)
+        self.assertIn("16000 Hz", text)
+        self.assertIn("rms dBFS", text)
+
     def test_stereo_depth_config_keeps_native_decimation_by_default(self) -> None:
         pipeline = dai.Pipeline()
         stereo = pipeline.create(dai.node.StereoDepth)
@@ -158,6 +219,71 @@ class RecordingPlaybackTests(unittest.TestCase):
             self.assertEqual(gui_event["frame"].shape, (2, 2, 3))
             self.assertEqual(gui_event["seq"], 1)
 
+    def test_recording_session_preserves_audio_chunks_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio = np.arange(24, dtype=np.int16).reshape(4, 6)
+            audio_metadata = {
+                "status": "connected",
+                "name": "reSpeaker XVF3800 4-Mic Array",
+                "index": 1,
+                "sample_rate": 16000,
+                "channels": 6,
+                "channel_map": [
+                    "processed_auto_select",
+                    "raw_mic_0",
+                    "raw_mic_2",
+                    "asr_or_aec_residual_3",
+                    "raw_mic_1",
+                    "raw_mic_3",
+                ],
+            }
+
+            session = RecordingSession(
+                Path(temp_dir),
+                ViewerConfig(),
+                {"name": "Fake OAK", "mxid": "FAKE123", "usb_label": "recorded", "imu_enabled": True, "cameras": []},
+                None,
+                audio_metadata,
+            )
+            recorder = RecorderThread(session, max_queue_size=8)
+            recorder.start()
+            self.assertTrue(
+                recorder.submit(
+                    make_audio_sample(
+                        audio,
+                        1,
+                        {
+                            "sample_rate": 16000,
+                            "channels": 6,
+                            "frames": 4,
+                            "chunk_index": 1,
+                            "chunk_start_host_ns": 100_000_000,
+                            "chunk_end_host_ns": 100_250_000,
+                        },
+                    )
+                )
+            )
+            recorder.stop()
+            recorder.join(timeout=5)
+            self.assertFalse(recorder.is_alive())
+
+            metadata = json.loads((session.path / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["audio"]["status"], "connected")
+            self.assertEqual(metadata["audio"]["channels"], 6)
+            self.assertEqual(metadata["audio_counts"]["respeaker_audio"], 1)
+            self.assertEqual(metadata["audio_stats"]["respeaker_audio"]["count"], 1)
+            self.assertIn("audio", metadata["storage"])
+
+            audio_events = read_jsonl(session.path / "audio.jsonl")
+            self.assertEqual(len(audio_events), 1)
+            self.assertEqual(audio_events[0]["type"], "audio")
+            self.assertEqual(audio_events[0]["shape"], [4, 6])
+            self.assertEqual(audio_events[0]["dtype"], "int16")
+            self.assertEqual(audio_events[0]["frames"], 4)
+            self.assertEqual(audio_events[0]["sample_rate"], 16000)
+            loaded_audio = np.load(session.path / audio_events[0]["payload_path"])
+            np.testing.assert_array_equal(loaded_audio, audio)
+
     def test_recording_session_preserves_each_stream_output_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             rgb = np.zeros((2, 4, 3), dtype=np.uint8)
@@ -215,7 +341,7 @@ class RecordingPlaybackTests(unittest.TestCase):
             self.assertFalse(recorder.is_alive())
 
             metadata = json.loads((session.path / "metadata.json").read_text(encoding="utf-8"))
-            self.assertEqual(metadata["schema_version"], 3)
+            self.assertEqual(metadata["schema_version"], 4)
             self.assertEqual(metadata["recording"]["sync_policy"], "realtime_consumed")
             self.assertEqual(metadata["recording"]["output_queue"], {"blocking": False, "max_size": 3})
 
@@ -266,6 +392,95 @@ class RecordingPlaybackTests(unittest.TestCase):
             self.assertTrue(any(event.get("type") == "metadata" for event in emitted))
             self.assertEqual(len([event for event in emitted if event.get("type") == "frame"]), 2)
             self.assertTrue(any(event.get("state") == "done" for event in emitted))
+
+    def test_playback_worker_plays_saved_audio_chunks(self) -> None:
+        class FakeAudioSink:
+            def __init__(self) -> None:
+                self.started: list[dict] = []
+                self.writes: list[tuple[np.ndarray, dict]] = []
+                self.stopped = False
+
+            def start(self, metadata: dict) -> None:
+                self.started.append(metadata)
+
+            def write(self, audio: np.ndarray, record: dict) -> None:
+                self.writes.append((audio.copy(), dict(record)))
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio = np.arange(24, dtype=np.int16).reshape(4, 6)
+            audio_metadata = {
+                "status": "connected",
+                "name": "reSpeaker XVF3800 4-Mic Array",
+                "index": 1,
+                "sample_rate": 16000,
+                "channels": 6,
+                "channel_map": [
+                    "processed_auto_select",
+                    "raw_mic_0",
+                    "raw_mic_2",
+                    "asr_or_aec_residual_3",
+                    "raw_mic_1",
+                    "raw_mic_3",
+                ],
+            }
+            session = RecordingSession(
+                Path(temp_dir),
+                ViewerConfig(),
+                {"name": "Fake OAK", "mxid": "FAKE123", "usb_label": "recorded", "imu_enabled": True, "cameras": []},
+                None,
+                audio_metadata,
+            )
+            recorder = RecorderThread(session)
+            recorder.start()
+            recorder.submit(
+                make_audio_sample(
+                    audio,
+                    1,
+                    {
+                        "sample_rate": 16000,
+                        "channels": 6,
+                        "frames": 4,
+                        "chunk_index": 1,
+                        "sample_offset": 0,
+                        "chunk_start_host_ns": 100_000_000,
+                        "chunk_end_host_ns": 100_250_000,
+                    },
+                )
+            )
+            recorder.stop()
+            recorder.join(timeout=5)
+
+            sink = FakeAudioSink()
+            emitted: queue.Queue[dict] = queue.Queue()
+            worker = PlaybackWorker(
+                session.path,
+                emitted,
+                max_depth_mm=8000,
+                speed=1000.0,
+                play_audio=True,
+                audio_sink_factory=lambda _events: sink,
+            )
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+            self.assertEqual(len(sink.started), 1)
+            self.assertTrue(sink.stopped)
+            self.assertEqual(len(sink.writes), 1)
+            np.testing.assert_array_equal(sink.writes[0][0], audio)
+            self.assertEqual(sink.writes[0][1]["type"], "audio")
+
+            events = []
+            while not emitted.empty():
+                events.append(emitted.get_nowait())
+            audio_monitor_events = [event for event in events if event.get("type") == "audio_monitor"]
+            self.assertEqual(len(audio_monitor_events), 1)
+            self.assertEqual(audio_monitor_events[0]["chunk_index"], 1)
+            self.assertIn("playback", audio_monitor_events[0]["text"])
+            self.assertTrue(any(event.get("state") == "done" for event in events))
 
     def test_playback_uses_host_received_timestamps_for_mixed_clock_events(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
